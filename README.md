@@ -135,3 +135,11 @@ pytest tests/
 - AWS EventBridge (scheduled triggers)
 - boto3 (AWS SDK for Python)
 - pytest + unittest.mock (local testing without hitting real AWS)
+
+---
+
+## 👨‍💻 Author
+
+Kapil Singhal 
+Data & Cloud Engineer 
+
