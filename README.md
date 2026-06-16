@@ -140,6 +140,6 @@ pytest tests/
 
 ## 👨‍💻 Author
 
-Kapil Singhal 
+Kapil Singhal <br>
 Data & Cloud Engineer 
 
