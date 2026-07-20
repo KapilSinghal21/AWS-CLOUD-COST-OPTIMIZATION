@@ -1,42 +1,92 @@
+"""
+Lambda: ebs_snapshots
+Detects and deletes stale EBS snapshots (orphaned or from unattached volumes).
+
+Upgrades over base version:
+- DRY_RUN mode: when enabled, logs what WOULD be deleted without actually deleting
+- Cost savings report: estimates monthly $ saved based on snapshot size
+- Structured summary returned at the end of every run
+"""
 import boto3
+import os
+from datetime import datetime, timezone
+
 
 def lambda_handler(event, context):
-    ec2 = boto3.client('ec2')
+    dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
+    snapshot_price_per_gb_month = float(os.environ.get("SNAPSHOT_PRICE_PER_GB_MONTH", "0.05"))
 
-    # Get all EBS snapshots owned by this account
-    response = ec2.describe_snapshots(OwnerIds=['self'])
+    ec2 = boto3.client("ec2")
 
-    # Get all running EC2 instance IDs
-    instances_response = ec2.describe_instances(
-        Filters=[{'Name': 'instance-state-name', 'Values': ['running']}]
-    )
+    # Step 1: get all snapshots owned by this account
+    snapshots = ec2.describe_snapshots(OwnerIds=["self"])["Snapshots"]
+
+    # Step 2: get all currently active (running) instance IDs, to check volume attachment
     active_instance_ids = set()
-    for reservation in instances_response['Reservations']:
-        for instance in reservation['Instances']:
-            active_instance_ids.add(instance['InstanceId'])
+    reservations = ec2.describe_instances(
+        Filters=[{"Name": "instance-state-name", "Values": ["running"]}]
+    )["Reservations"]
+    for reservation in reservations:
+        for instance in reservation["Instances"]:
+            active_instance_ids.add(instance["InstanceId"])
 
-    deleted_count = 0
+    stale_snapshots = []
 
-    for snapshot in response['Snapshots']:
-        snapshot_id = snapshot['SnapshotId']
-        volume_id = snapshot.get('VolumeId')
+    for snapshot in snapshots:
+        snapshot_id = snapshot["SnapshotId"]
+        volume_id = snapshot.get("VolumeId")
+        size_gb = snapshot.get("VolumeSize", 0)
+        is_stale = False
+        reason = ""
 
         if not volume_id:
-            ec2.delete_snapshot(SnapshotId=snapshot_id)
-            print(f"Deleted {snapshot_id} — not attached to any volume.")
-            deleted_count += 1
+            is_stale = True
+            reason = "no associated volume"
         else:
             try:
-                volume_response = ec2.describe_volumes(VolumeIds=[volume_id])
-                if not volume_response['Volumes'][0]['Attachments']:
-                    ec2.delete_snapshot(SnapshotId=snapshot_id)
-                    print(f"Deleted {snapshot_id} — volume not attached to any instance.")
-                    deleted_count += 1
+                volume_resp = ec2.describe_volumes(VolumeIds=[volume_id])
+                volume = volume_resp["Volumes"][0]
+                attachments = volume.get("Attachments", [])
+                attached_to_running = any(
+                    a["InstanceId"] in active_instance_ids for a in attachments
+                )
+                if not attached_to_running:
+                    is_stale = True
+                    reason = "volume not attached to a running instance"
             except ec2.exceptions.ClientError as e:
-                if e.response['Error']['Code'] == 'InvalidVolume.NotFound':
-                    ec2.delete_snapshot(SnapshotId=snapshot_id)
-                    print(f"Deleted {snapshot_id} — associated volume no longer exists.")
-                    deleted_count += 1
+                if "InvalidVolume.NotFound" in str(e):
+                    is_stale = True
+                    reason = "volume no longer exists"
+                else:
+                    raise
 
-    print(f"Total snapshots deleted: {deleted_count}")
-    return {"deleted_snapshots": deleted_count}
+        if is_stale:
+            stale_snapshots.append({"id": snapshot_id, "size_gb": size_gb, "reason": reason})
+
+    # Step 3: act on stale snapshots (delete, or log if dry-run)
+    deleted = []
+    for snap in stale_snapshots:
+        if dry_run:
+            print(f"[DRY RUN] Would delete snapshot {snap['id']} ({snap['size_gb']} GB) - {snap['reason']}")
+        else:
+            ec2.delete_snapshot(SnapshotId=snap["id"])
+            print(f"[DELETED] Snapshot {snap['id']} ({snap['size_gb']} GB) - {snap['reason']}")
+        deleted.append(snap)
+
+    # Step 4: cost savings report
+    total_gb = sum(s["size_gb"] for s in deleted)
+    estimated_monthly_savings = round(total_gb * snapshot_price_per_gb_month, 2)
+
+    summary = {
+        "lambda": "ebs_snapshots",
+        "dry_run": dry_run,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "snapshots_flagged": len(deleted),
+        "deleted_snapshots": len(deleted) if not dry_run else 0,
+        "total_size_gb": total_gb,
+        "estimated_monthly_savings_usd": estimated_monthly_savings,
+        "details": deleted,
+    }
+
+    print(f"[SUMMARY] {summary}")
+    return summary

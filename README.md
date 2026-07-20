@@ -2,7 +2,7 @@
 
 An automated cost optimization suite using AWS Lambda functions that identify and clean up stale/unused AWS resources — reducing cloud bills without any manual effort.
 
-Each Lambda runs on a weekly schedule via EventBridge and targets a different type of wasted resource.
+Each Lambda runs on a weekly schedule via EventBridge and targets a different type of wasted resource. Every Lambda supports a **dry-run mode** and produces a **cost savings report** on every run.
 
 ---
 
@@ -14,6 +14,59 @@ Each Lambda runs on a weekly schedule via EventBridge and targets a different ty
 | `unused_eips` | Elastic IPs | Releases EIPs that are allocated but not attached to any instance |
 | `idle_ec2` | EC2 Instances | Tags stopped instances idle for 7+ days as `Stale` for review |
 | `unused_iam_keys` | IAM Access Keys | Disables active access keys unused for 90+ days |
+
+---
+
+## Safety first: Dry-run mode
+
+Every Lambda checks a `DRY_RUN` environment variable, which **defaults to `true`**. In dry-run mode, each function logs exactly what it *would* delete/release/tag/disable, without taking any real action:
+
+```
+[DRY RUN] Would delete snapshot snap-0123abcd (40 GB) - volume no longer exists
+```
+
+Once you've reviewed a few weeks of dry-run logs and are confident in the logic, set `DRY_RUN=false` on the Lambda's environment variables to let it take real action. This is the same review-before-automate practice used for any automation that touches production infrastructure.
+
+---
+
+## Cost savings reporting
+
+Every Lambda returns a structured summary at the end of each run:
+
+```json
+{
+  "lambda": "ebs_snapshots",
+  "dry_run": true,
+  "timestamp": "2026-07-20T10:00:00+00:00",
+  "snapshots_flagged": 4,
+  "total_size_gb": 120,
+  "estimated_monthly_savings_usd": 6.0,
+  "details": [...]
+}
+```
+
+- `ebs_snapshots` and `unused_eips` report an estimated dollar savings per month.
+- `idle_ec2` reports the estimated monthly cost still being incurred by volumes attached to long-stopped instances (since stopping an instance doesn't delete its storage).
+- `unused_iam_keys` reports `total_risk_days_eliminated` instead of a dollar figure, since its value is security risk reduction rather than direct cost savings.
+
+These summaries can be forwarded to SNS/email/Slack, or aggregated across all four Lambdas into a single weekly cost-optimization report.
+
+---
+
+## Configuration
+
+All thresholds and pricing assumptions are environment-configurable, not hardcoded:
+
+| Variable | Used by | Default |
+|---|---|---|
+| `DRY_RUN` | All Lambdas | `true` |
+| `SNAPSHOT_PRICE_PER_GB_MONTH` | ebs_snapshots | `0.05` |
+| `EIP_PRICE_PER_HOUR` | unused_eips | `0.005` |
+| `EBS_PRICE_PER_GB_MONTH` | idle_ec2 | `0.08` |
+| `IDLE_THRESHOLD_DAYS` | idle_ec2 | `7` |
+| `UNUSED_THRESHOLD_DAYS` | unused_iam_keys | `90` |
+
+Adjust these per your AWS region's actual pricing or your organization's preferred staleness windows, without touching any code.
 
 ---
 
@@ -57,17 +110,19 @@ aws-cost-optimization/
 1. Go to **AWS Console → Lambda → Create function**
 2. Choose **Author from scratch**, runtime **Python 3.12**
 3. Copy-paste the code from the relevant `src/` folder
-4. Under **Configuration → Permissions**, attach an IAM role with least-privilege permissions (see below)
-5. Add a trigger: **EventBridge → Create new rule → Schedule expression** → `rate(7 days)`
+4. Under **Configuration → Environment variables**, set `DRY_RUN=true` to start (recommended), plus any threshold/pricing overrides you need
+5. Under **Configuration → Permissions**, attach an IAM role with least-privilege permissions (see below)
+6. Add a trigger: **EventBridge → Create new rule → Schedule expression** → `rate(7 days)`
+7. After reviewing a few dry-run reports in CloudWatch Logs, set `DRY_RUN=false` to enable real cleanup
 
 ---
 
 ## IAM permissions needed
 
-Each Lambda needs its own execution role. Attach only what's required:
+Each Lambda needs its own execution role. Attach only what's required (principle of least privilege):
 
 **ebs_snapshots**
-```json
+```
 {
   "Effect": "Allow",
   "Action": [
@@ -81,7 +136,7 @@ Each Lambda needs its own execution role. Attach only what's required:
 ```
 
 **unused_eips**
-```json
+```
 {
   "Effect": "Allow",
   "Action": [
@@ -93,7 +148,7 @@ Each Lambda needs its own execution role. Attach only what's required:
 ```
 
 **idle_ec2**
-```json
+```
 {
   "Effect": "Allow",
   "Action": [
@@ -105,7 +160,7 @@ Each Lambda needs its own execution role. Attach only what's required:
 ```
 
 **unused_iam_keys**
-```json
+```
 {
   "Effect": "Allow",
   "Action": [
@@ -122,7 +177,7 @@ Each Lambda needs its own execution role. Attach only what's required:
 
 ## Running tests locally
 
-```bash
+```
 pip install pytest boto3
 pytest tests/
 ```
@@ -140,6 +195,5 @@ pytest tests/
 
 ## 👨‍💻 Author
 
-Kapil Singhal <br>
-Data & Cloud Engineer 
-
+Kapil Singhal
+Data & Cloud Engineer

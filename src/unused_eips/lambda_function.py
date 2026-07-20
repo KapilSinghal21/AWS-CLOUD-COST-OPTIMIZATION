@@ -1,23 +1,55 @@
+"""
+Lambda: unused_eips
+Detects and releases Elastic IPs that are allocated but not attached to any instance.
+
+Upgrades over base version:
+- DRY_RUN mode: when enabled, logs what WOULD be released without actually releasing
+- Cost savings report: estimates monthly $ saved from releasing idle EIPs
+- Structured summary returned at the end of every run
+"""
 import boto3
+import os
+from datetime import datetime, timezone
+
 
 def lambda_handler(event, context):
-    ec2 = boto3.client('ec2')
+    dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
+    eip_price_per_hour = float(os.environ.get("EIP_PRICE_PER_HOUR", "0.005"))
+    hours_per_month = 730
 
-    # Get all Elastic IPs in the account
-    response = ec2.describe_addresses()
+    ec2 = boto3.client("ec2")
 
-    released_count = 0
+    addresses = ec2.describe_addresses()["Addresses"]
 
-    for address in response['Addresses']:
-        allocation_id = address.get('AllocationId')
-        association_id = address.get('AssociationId')
-        public_ip = address.get('PublicIp')
+    unused_eips = []
+    for address in addresses:
+        is_attached = bool(address.get("AssociationId"))
+        if not is_attached:
+            unused_eips.append({
+                "allocation_id": address.get("AllocationId"),
+                "public_ip": address.get("PublicIp"),
+            })
 
-        # If no AssociationId, the EIP is not attached to anything — costs money for nothing
-        if not association_id:
-            ec2.release_address(AllocationId=allocation_id)
-            print(f"Released Elastic IP {public_ip} (AllocationId: {allocation_id}) — was not associated with any instance.")
-            released_count += 1
+    released = []
+    for eip in unused_eips:
+        if dry_run:
+            print(f"[DRY RUN] Would release EIP {eip['public_ip']} (AllocationId: {eip['allocation_id']})")
+        else:
+            ec2.release_address(AllocationId=eip["allocation_id"])
+            print(f"[RELEASED] EIP {eip['public_ip']} (AllocationId: {eip['allocation_id']})")
+        released.append(eip)
 
-    print(f"Total Elastic IPs released: {released_count}")
-    return {"released_eips": released_count}
+    estimated_monthly_savings = round(len(released) * eip_price_per_hour * hours_per_month, 2)
+
+    summary = {
+        "lambda": "unused_eips",
+        "dry_run": dry_run,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "eips_flagged": len(released),
+        "released_eips": len(released) if not dry_run else 0,
+        "estimated_monthly_savings_usd": estimated_monthly_savings,
+        "details": released,
+    }
+
+    print(f"[SUMMARY] {summary}")
+    return summary
